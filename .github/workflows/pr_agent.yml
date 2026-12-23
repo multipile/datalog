@@ -1,0 +1,65 @@
+name: pr-agent
+
+# An AI review of each pull request, by PR-Agent (https://docs.pr-agent.ai).
+# It runs by itself on a pull request from a branch of this repository, once
+# it is not a draft. Anyone with write access can also ask for it in a
+# comment, on any pull request: /review, /ask <question>, /describe.
+#
+# Nothing here checks out or runs the pull request's code. Keep it so: a
+# comment's run holds the API key, on a fork's pull request too.
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: write # for the comments
+  pull-requests: write
+
+jobs:
+  pr_agent:
+    # A pull request from a fork gets no secrets, so it is not reviewed by
+    # itself.
+    if: >-
+      github.event.sender.type != 'Bot' && (
+        (github.event_name == 'pull_request' &&
+         !github.event.pull_request.draft &&
+         github.event.pull_request.head.repo.full_name == github.repository) ||
+        (github.event_name == 'issue_comment' &&
+         github.event.issue.pull_request &&
+         startsWith(github.event.comment.body, '/')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Anyone can comment on a public repository, and PR-Agent does not ask
+      # who did. The comment's author_association can't tell either: it hides
+      # a private membership of the organization.
+      - name: Check that the commenter can write here
+        id: commenter
+        if: github.event_name == 'issue_comment'
+        run: |
+          permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$COMMENTER/permission" --jq .permission)
+          case "$permission" in
+            admin | write) echo "trusted=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::notice::the commenter has no write access, so the command is ignored" ;;
+          esac
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+
+      # 0.51.0, by digest, so that a new release never gets the key unread.
+      - name: Run PR-Agent
+        if: github.event_name == 'pull_request' || steps.commenter.outputs.trusted == 'true'
+        uses: docker://pragent/pr-agent@sha256:94c7134dc1d6addde4e3d62738d6076996e3cf0ef561fc5e15eb72d46667e2dd
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ANTHROPIC.KEY: ${{ secrets.ANTHROPIC_KEY }}
+          config.model: "anthropic/claude-opus-5-5"
+          config.fallback_models: '["anthropic/claude-sonnet-5-5"]'
+          github_action_config.auto_review: "true"
+          github_action_config.auto_improve: "false" # it would run the same review
+          # A pull request's description is its author's: /describe comments.
+          github_action_config.auto_describe: "false"
+          pr_description.publish_description_as_comment: "true"
